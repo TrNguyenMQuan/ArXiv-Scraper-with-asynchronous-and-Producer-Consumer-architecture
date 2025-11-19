@@ -1,0 +1,9 @@
+# To re-produce the environment
+# Required for asynchronous HTTP requests
+aiohttp
+# Required for asynchronous file operations
+aiofiles
+# Required for monitoring memory footprint
+psutil
+# Required by Google Colab/Jupyter to run notebooks
+nbformat

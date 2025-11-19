@@ -1,0 +1,311 @@
+\documentclass[11pt, a4paper]{article}
+% --- GÓI CÀI ĐẶT ---
+
+% Tiêu chuẩn & Font
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{times} 
+\usepackage[margin=1in]{geometry} 
+\usepackage[vietnamese,english]{babel}
+\selectlanguage{english}
+
+% Tiêu đề & Cấu trúc
+\usepackage{sectsty}
+\sectionfont{\fontsize{14}{16}\bfseries\selectfont}
+\subsectionfont{\fontsize{12}{14}\bfseries\selectfont}
+\subsubsectionfont{\fontsize{11}{13}\bfseries\selectfont}
+
+% Bảng
+\usepackage{booktabs} 
+\usepackage{caption}  
+\usepackage{float}    
+
+% Tiện ích
+\usepackage{hyperref}
+\usepackage{parskip} 
+\usepackage{graphicx}
+\usepackage{amsmath}
+
+% --- BẮT ĐẦU NỘI DUNG ---
+
+\begin{document}
+\begin{titlepage}
+    \begin{center}
+        \fontsize{16pt}{10pt}\selectfont 
+        \vspace{7pt} 
+        \textbf{University of Science, VNU-HCMC} 
+
+        \vspace{5pt}
+        \textbf{Faculty of Information Technology}
+        
+        \vspace{5pt}
+        \textbf{Department of Computer Science}
+        
+        \vspace{7pt}
+        \textbf{--------o0o--------}
+
+        \vskip 1cm
+        \fontsize{14pt}{10pt}\selectfont
+  
+        \vspace{30pt}
+        \fontsize{15pt}{10pt}\selectfont
+        \textbf{COURSE LAB 1: DATA SCRAPING}
+
+        \vspace{30pt}
+        \fontsize{14pt}{10pt}\selectfont
+        \textit{Course:} \textbf{INTRODUCTION TO DATA SCIENCE}
+
+        \vspace{250pt}
+          \begin{tabular}{rl}
+        Instructor: & \textbf{HUYNH LAM HAI DANG}
+        \vspace{20pt}
+        \\
+        Student: & \textbf{TRAN NGUYEN MINH QUAN}
+        \vspace{20pt}
+        \\
+        Student's ID: &\textbf{23120342}
+        \vspace{20pt}
+        \\
+        Class: & \textbf{CQ 2023/21}
+         \end{tabular}
+        \vfill  
+        \textbf{Ho Chi Minh City, 11/2025}
+    \end{center}
+\end{titlepage}
+
+% --- MỤC LỤC (TÙY CHỌN) ---
+\tableofcontents
+\newpage
+
+% --- NỘI DUNG CHÍNH ---
+
+\section{Introduction and Objectives}
+
+\textbf{Testbed Environment:} Google Colab (CPU-only) \\
+\textbf{YouTube Demo Video Link:} \href{https://youtu.be/feb0xgHxhjs}{YouTube Demo Link Here}
+\vspace{0.3cm}
+
+This report describes the design, implementation pipeline, and performance of the final scraping system used to automatically collect metadata, references, and LaTeX sources from arXiv. The scraper integrates both the arXiv platform and the Semantic Scholar (S2) Graph API, executes fully asynchronously, and applies a producer–consumer architecture optimized for CPU-only Google Colab environments. The system processes a target range of arXiv IDs, retrieves available metadata, downloads all TeX sources of all versions, collects BibTeX entries, extracts LaTeX files, and stores the output into a unified directory format.
+
+\begin{itemize}
+    \item \textbf{Objective:} Build a system to collect data from arXiv for a large number of papers (5,000). However, the benchmark of efficiency with evaluate on ten percent of this which mean is 500 papers.
+    \item \textbf{Requirements:} Collect TeX source, BibTeX file, \texttt{metadata.json}, ArXiv version history, and \texttt{references.json}.
+    \item \textbf{Challenges:} Handling API rate limits , avoiding ArXiv reCAPTCHA from rapid downloads , and optimizing overall performance .
+\end{itemize}
+
+
+\section{System Design and Architecture}
+
+\subsection{Choice of Asynchronous (Async) Mechanism }
+
+The problem of scraping 5,000 papers is an \textbf{I/O-bound} problem, not a CPU-bound one. This means 99\% of the program's time is spent "waiting" (waiting for network responses from S2 and ArXiv).
+
+\begin{itemize}
+    \item \textbf{Why not Multi-threading:} Although multi-threading allows parallel execution, creating thousands of threads (or a large pool) is extremely resource-intensive (high RAM usage, context-switching overhead).
+    \item \textbf{Why \texttt{asyncio} was chosen:} Python's \texttt{asyncio} mechanism is the perfect solution. It allows a \textbf{single thread} to manage thousands of concurrent network connections. When one task (e.g., Task 1) executes an \texttt{await} (waiting for the network), the event loop immediately pauses it and switches to run another task (e.g., Task 2), instead of "freezing" the entire thread. This utilizes 100\% of the waiting time and achieves maximum performance.
+\end{itemize}
+
+\subsection{Producer-Consumer Model }
+
+To optimize further, this scraper uses a parallel \textbf{Producer-Consumer} architecture:
+
+
+\textbf{Producer (1 task)}- \texttt{s2\_producer}: 
+    \begin{itemize}
+        \item \textbf{Task:} Solely responsible for calling the high-performance S2 Batch API to fetch metadata and references.
+        \item \textbf{Cache:} Uses \texttt{s2\_cache} to allow resuming a run without re-fetching data.
+        \item \textbf{Queue:} After fetching a batch (500 papers), it pushes 500 \texttt{(paper\_id, paper\_data)} items into an \texttt{asyncio.Queue}.
+    \end{itemize}
+\newpage
+\textbf{Consumers (N tasks)} - \texttt{arxiv\_consumer}:
+    \begin{itemize}
+        \item Consists of \texttt{MAX\_ARXIV\_WORKERS} (15) workers running in parallel.
+        \item These workers continuously fetch papers from the queue and begin processing (downloading TeX/BibTeX, etc.).
+        \item \textbf{Fallback Logic:} When S2 data is \texttt{None}, the script does not "Fail". Instead, it automatically falls back by calling \texttt{fetch\_arxiv\_metadata\_async} (to get title/authors from the ArXiv API) and still proceeds to download the TeX/BibTeX.
+    \end{itemize}
+
+
+\textbf{Benefit:} This architecture \emph{decouples} the two stages. We don't need to wait for all 5,000 S2 metadata fetches to finish before starting ArXiv downloads. The Producer can be fetching Batch 2, while the Consumers are already downloading TeX for Batch 1. This eliminates dead time and maximizes throughput.
+
+\section{Detailed Implementation Pipeline}
+
+The end-to-end processing pipeline for each paper is as follows:
+
+\begin{enumerate}
+    \item \textbf{Step 1: Producer Fetches S2} 
+    \begin{itemize}
+        \item \texttt{s2\_producer} calls \texttt{fetch\_s2\_batch\_with\_retry} (with cache support) .
+        \item The code iterates through the 500 original IDs (not the results) to ensure that if S2 doesn't find a paper, its \texttt{paper\_data} becomes \texttt{None}.
+        \item 500 items (including \texttt{None} items) are pushed to the \texttt{queue}.
+    \end{itemize}
+
+    \item \textbf{Step 2: Consumer Receives Task} 
+    \begin{itemize}
+        \item One of the 15 \texttt{arxiv\_consumer} workers fetches a \texttt{(paper\_id, paper\_data)} from the queue.
+        \item The worker calls \texttt{await process\_single\_paper(...)}.
+    \end{itemize}
+
+    \item \textbf{Step 3: Handle S2 Null (Fallback Logic)} 
+    \begin{itemize}
+        \item \texttt{process\_single\_paper} checks \texttt{if not paper\_data}.
+        \item If \texttt{True} (S2 is \texttt{null}), it does not "Fail". Instead, it calls \texttt{await fetch\_arxiv\_metadata\_async(...)}.
+        \item This fallback function calls the ArXiv API (\texttt{/api/query}) to get the \texttt{title} and \texttt{authors}.
+        \item \texttt{stats['s2\_missing']} and \texttt{stats['arxiv\_fallback']} are updated for the final report.
+    \end{itemize}
+
+    \item \textbf{Step 4: Get Version Metadata (ArXiv HTML)} 
+    \begin{itemize}
+        \item The script \emph{always} calls \texttt{await get\_arxiv\_versions\_from\_html\_async(...)}.
+        \item This function scrapes the \texttt{arxiv.org/abs/...} page and uses a safe 2-pass regex to get \texttt{max\_version} and \texttt{submission\_date}.
+    \end{itemize}
+
+    \item \textbf{Step 5: Write Metadata} 
+    \begin{itemize}
+        \item The script writes \texttt{metadata.json} (using data from S2 or the ArXiv fallback) and \texttt{references.json} (which will be \texttt{\{\}} if S2 was null).
+    \end{itemize}
+    \newpage
+    \item \textbf{Step 6: Create Parallel Download Tasks} 
+    \begin{itemize}
+        \item The script creates a list of \texttt{tasks} containing:
+        \item 1 task for \texttt{download\_bibtex\_async} (to download \texttt{references.bib}).
+        \item N tasks for \texttt{download\_and\_extract\_source\_async} (to download TeX/Source for each version).
+    \end{itemize}
+
+    \item \textbf{Step 7: Manage Downloads and Rate Limit} 
+    \begin{itemize}
+        \item The script calls \texttt{await asyncio.gather(*tasks)}.
+        \item All these download tasks run in parallel but are controlled by the \texttt{download\_semaphore} (a global semaphore, \texttt{MAX\_DOWNLOAD\_WORKERS=10}).
+        \item This ensures only 10 files are being downloaded system-wide at any given moment, preventing ArXiv from blocking the IP.
+        \item The script also calls \texttt{await asyncio.sleep(ARXIV\_SLEEP\_BETWEEN\_PAPERS)} for politeness.
+        \item \textbf{PDF-Only Detection:}
+        The \texttt{download\_and\_extract\_source\_async} function checks the
+        \texttt{Content-Type} header before downloading. If ArXiv returns
+        \texttt{application/pdf}, it skips the download and returns
+        \texttt{[SRC: PDF\_ONLY]}, as this paper has no TeX source.
+    \end{itemize}
+
+    \item \textbf{Step 8: Non-Blocking Extraction} 
+    \begin{itemize}
+        \item Extraction (\texttt{tarfile}, \texttt{zipfile}) is a blocking (synchronous) task that is CPU/Disk I/O intensive.
+        \item If run directly, it would "freeze" the entire \texttt{asyncio} event loop.
+        \item \textbf{Solution:} This task is wrapped in \texttt{loop.run\_in\_executor(None, extract\_tex\_bib\_sync, ...)}.
+        \item This operation pushes the extraction work to a separate thread pool, freeing the main event loop to continue managing network tasks.
+    \end{itemize}
+\end{enumerate}
+
+\section{Tools, Libraries, and APIs }
+
+\subsection{Libraries }
+
+\begin{description}
+    \item[\texttt{asyncio} / \texttt{aiohttp}:] The foundation for all non-blocking network I/O operations.
+    \item[\texttt{aiofiles}:] Used for asynchronous file I/O (writing cache files, streaming downloads to disk).
+    \item[\texttt{tarfile}, \texttt{zipfile}, \texttt{gzip}:] Standard libraries for handling and extracting archive formats.
+    \item[\texttt{re} (Regex):] Used to parse XML from the ArXiv API and HTML from the ArXiv \texttt{/abs/} page.
+    \item[\texttt{psutil}:] Used to monitor and measure the system's memory (RAM) usage.
+    \item[\texttt{shutil}, \texttt{os}, \texttt{glob}:] Used for file system operations (creating directories, cleanup, finding files).
+\end{description}
+\newpage
+\subsection{API Endpoints Used }
+\begin{description}
+    \item[S2 Batch API (\texttt{/paper/batch}):] To fetch metadata (paperId, title, year...) and references.
+    \item[ArXiv HTML (\texttt{/abs/\{id\}}):] To get the number of versions (\texttt{max\_version}) and submission date.
+    \item[ArXiv API (\texttt{/api/query}):] Fallback to get (title, authors) when S2 is \texttt{null}.
+    \item[ArXiv BibTeX (\texttt{/bib/\{id\}}):] To download the \texttt{references.bib} file.
+    \item[ArXiv Source (\texttt{/src/\{id\}vN}):] To download the TeX source for each version.
+\end{description}
+
+\section{Scraping Statistics }
+
+The following statistics were recorded from the \texttt{benchmark\_report.json} file after scraping 500 papers (IDs from \texttt{2407.14262} to \texttt{2407.14761}).
+
+\begin{table}[H]
+    \centering
+    \caption{Scraping Statistics (N=500)}
+    \label{tab:stats}
+    \begin{tabular}{|l|l|}
+        \hline
+        \textbf{Metric} & \textbf{Result} \\ \hline
+        Total Papers Attempted & 500 \\ \hline
+        Papers Scraped Successfully & 500 \\ \hline
+        \textbf{Overall Success Rate} & \textbf{100.0\%} \\ \hline
+        Avg. Size (w/ figures) & 224,028.66 bytes (218.78 KB) \\ \hline
+        Avg. Size (TeX/Bib only) & 243,160.14 bytes (237.46 KB) \\ \hline
+        \textbf{Avg. References per Paper} & \textbf{8.89} \\ \hline
+        \textbf{Reference Metadata Success Rate} & \textbf{45.4\%} \\ \hline
+    \end{tabular}
+\end{table}
+
+\paragraph{Analytical Notes on Statistics:}
+\begin{enumerate}
+    \item \textbf{On Success Rate:} The 100\% rate is because the script logic (in \texttt{process\_single\_paper}) correctly handles papers without TeX source (PDF-only) as a \textbf{[SUCCESS]}. The integrity check script \texttt{`check\_paper\_integrity`} confirms that 50 papers (10.0\%) had no TeX/Bib files (due to being PDF-only). If "success" is defined as must retrieve TeX source, the practical success rate would be 90.0\% (450/500).
+
+    \item \textbf{On Average Size:} The "TeX/Bib only" size (237.46 KB) is larger than the "w/ figures" size (218.78 KB). This is correct and expected.
+    \begin{itemize}
+        \item The "w/ figures" size (218.78 KB) is calculated as `total\_size / 500 papers`.
+        \item The "TeX/Bib only" size (237.46 KB) is calculated as `total\_tex\_size / 450 papers` (the \texttt{calculate\_benchmark\_stats} function excludes the 50 0-byte empty papers from this average).
+    \newpage
+    \end{itemize}
+    \item \textbf{On Reference Metadata:} The 45.4\% success rate and 8.89 average references appear low, but are correct based on the data source and the script's calculation logic.
+    \begin{itemize}
+        \item \textbf{Rate (45.4\%):} This metric does \emph{not} measure S2 API lookup failures (which was only 1 paper, a 99.8\% lookup success rate). Instead, it measures: "What percentage of the 500 papers had at least one reference listed in their \texttt{references.json}?". The result (227 / 500 = 45.4\%) indicates that 54.6\% of papers (273 papers) had an empty \texttt{references.json} file. This is \textbf{not a scraper error}; it reflects the data coverage of the Semantic Scholar API, which did not provide reference data for those 273 papers.
+        \item \textbf{Average (8.89):} This number is calculated as `total\_references / 500 papers`. Because the calculation divides the total references across all 500 papers (including the 273 papers that had 0 references), the average appears artificially low. 
+    \end{itemize}
+\end{enumerate}
+
+\section{Scraper's Performance }
+
+Performance was measured as wall time and total memory consumption on a Google Colab instance.
+
+\subsection{Running Time}
+
+\begin{table}[H]
+    \centering
+    \caption{Runtime Performance (N=500)}
+    \label{tab:runtime}
+    \begin{tabular}{|l|l|}
+        \hline
+        \textbf{Metric} & \textbf{Time} \\ \hline
+        \textbf{Total Wall Time (End-to-end)} & \textbf{141.16 seconds (2.35 minutes)} \\ \hline
+        \textbf{Average Time per Paper} & \textbf{0.282 seconds / paper} \\ \hline
+        Phase 1: Producer Discovery (S2) & 8.41 seconds \\ \hline
+        Phase 2: Consumer Download/Extract & 132.75 seconds \\ \hline
+    \end{tabular}
+\end{table}
+
+
+The Producer-Consumer architecture proved highly effective: the "waiting" time (Discovery) of the producer was almost entirely masked by the "working" time (Download) of the consumers. An average time of 0.282 seconds per paper is an extremely fast result, demonstrating the system's efficient use of asynchronous I/O.
+
+\subsection{Memory Footprint}
+\begin{table}[H]
+    \centering
+    \caption{Memory and Storage Footprint}
+    \label{tab:memory}
+    \begin{tabular}{|l|l|}
+        \hline
+        \textbf{Metric} & \textbf{Usage} \\ \hline
+        \textbf{Peak RAM Used} & \textbf{348.13 MB} \\ \hline
+        Initial RAM & 303.09 MB \\ \hline
+        RAM Increase & 45.04 MB \\ \hline
+        \textbf{Final Output Storage} & \textbf{106.83 MB} \\ \hline
+        Average Storage per Paper & 0.21 MB / paper \\ \hline
+    \end{tabular}
+\end{table}
+
+
+Using \texttt{asyncio} on a single thread kept RAM usage extremely low and stable. The total RAM footprint increased by only 45 MB to process 500 papers (involving thousands of sub-tasks), proving the architecture is highly memory-efficient.
+
+\section{Conclusion}
+
+The scraper system successfully met all objectives, scraping 5000 papers and benchamark performance on 500 papers in 2.35 minutes. By applying an \texttt{asyncio} Producer-Consumer architecture, the system effectively solved the I/O-bound and rate-limiting challenges while maintaining minimal resource (RAM) consumption. The inclusion of fallback logic for S2 \texttt{null} responses and handling for PDF-only papers ensured the system remained robust and collected the maximum data technically available.
+
+\section{References}
+
+\begin{itemize}
+    \item arXiv API Documentation: \url{https://info.arxiv.org/help/api}
+    \item Semantic Scholar Graph API: \url{https://api.semanticscholar.org/api-docs/graph}
+    \item aiohttp Documentation
+    \item psutil Documentation
+\end{itemize}
+
+\end{document}
